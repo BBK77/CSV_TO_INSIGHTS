@@ -1,0 +1,105 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSV to Insights - HTML Viewer</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    h1 { margin-bottom: 8px; }
+    .card { border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; margin-top: 16px; }
+    .row { margin: 6px 0; }
+    .muted { color: #666; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
+    code { background: #f6f8fa; padding: 2px 6px; border-radius: 4px; }
+    .badge { display: inline-block; background: #f0f0f0; border-radius: 12px; padding: 2px 8px; margin-right: 6px; }
+    #status { margin-top: 8px; }
+    #analyzeBtn { padding: 8px 12px; }
+  </style>
+</head>
+<body>
+  <h1>CSV to Insights</h1>
+  <div class="muted">Upload a CSV to see schema and quick statistics rendered below.</div>
+
+  <div class="card">
+    <input type="file" id="fileInput" accept=".csv,text/csv" />
+    <button id="analyzeBtn">Upload and Analyze</button>
+    <div id="status" class="muted"></div>
+  </div>
+
+  <div id="result" class="card" style="display:none"></div>
+
+  <script>
+    const $ = (sel) => document.querySelector(sel);
+
+    function renderAnalysis(data) {
+      const { filename, encoding, delimiter, analysis } = data;
+      const { rows, columns, column_summaries, high_null_columns, id_like_columns, date_columns } = analysis;
+
+      const cols = Object.entries(column_summaries);
+
+      let html = '';
+      html += `<div class="row"><strong>File</strong>: ${filename || '(uploaded)'} </div>`;
+      html += `<div class="row"><strong>Encoding</strong>: <code>${encoding}</code> | <strong>Delimiter</strong>: <code>${delimiter}</code></div>`;
+      html += `<div class="row"><strong>Shape</strong>: ${rows.toLocaleString()} rows × ${columns} columns</div>`;
+
+      if (high_null_columns && high_null_columns.length) {
+        html += `<div class="row"><strong>High-null columns (>=50%)</strong>: ${high_null_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+      }
+      if (id_like_columns && id_like_columns.length) {
+        html += `<div class="row"><strong>High-cardinality columns</strong>: ${id_like_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+      }
+      if (date_columns && date_columns.length) {
+        html += `<div class="row"><strong>Date columns</strong>: ${date_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+      }
+
+      html += `<h3>Columns</h3>`;
+      html += `<table><thead><tr><th>Name</th><th>Type</th><th>Null %</th><th>Unique</th><th>Top values</th><th>Stats</th></tr></thead><tbody>`;
+      for (const [name, s] of cols) {
+        const top = (s.top_values || []).map(tv => `${tv.value} (${tv.count})`).join(', ');
+        const statsPairs = Object.entries(s.stats || {})
+          .filter(([_, v]) => v !== null && v !== undefined)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', ');
+        html += `<tr>
+          <td><strong>${name}</strong></td>
+          <td>${s.logical_type}</td>
+          <td>${s.null_pct.toFixed(2)}%</td>
+          <td>${s.unique}</td>
+          <td>${top || ''}</td>
+          <td>${statsPairs || ''}</td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+
+      const el = document.querySelector('#result');
+      el.innerHTML = html;
+      el.style.display = '';
+    }
+
+    async function analyze() {
+      const file = document.querySelector('#fileInput').files[0];
+      if (!file) { document.querySelector('#status').textContent = 'Please choose a CSV file first.'; return; }
+      document.querySelector('#status').textContent = 'Uploading and analyzing...';
+      document.querySelector('#result').style.display = 'none';
+      try {
+        const form = new FormData();
+        form.append('file', file);
+        const resp = await fetch('/api/insights', { method: 'POST', body: form });
+        if (!resp.ok) {
+          const msg = await resp.text();
+          throw new Error(msg || 'Request failed');
+        }
+        const data = await resp.json();
+        renderAnalysis(data);
+        document.querySelector('#status').textContent = 'Done.';
+      } catch (err) {
+        document.querySelector('#status').textContent = 'Error: ' + (err?.message || err);
+      }
+    }
+
+    document.querySelector('#analyzeBtn').addEventListener('click', analyze);
+  </script>
+</body>
+</html>

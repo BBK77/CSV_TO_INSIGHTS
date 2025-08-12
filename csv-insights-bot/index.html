@@ -1,0 +1,196 @@
+﻿<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CSV to Insights (No Backend)</title>
+  <script src="https://cdn.jsdelivr.net/npm/papaparse@5.4.1/papaparse.min.js"></script>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 24px; }
+    h1 { margin-bottom: 8px; }
+    .card { border: 1px solid #e0e0e0; border-radius: 8px; padding: 16px; margin-top: 16px; }
+    .row { margin: 6px 0; }
+    .muted { color: #666; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { padding: 8px; border-bottom: 1px solid #eee; text-align: left; vertical-align: top; }
+    code { background: #f6f8fa; padding: 2px 6px; border-radius: 4px; }
+    .badge { display: inline-block; background: #f0f0f0; border-radius: 12px; padding: 2px 8px; margin-right: 6px; }
+    #status { margin-top: 8px; }
+    button { padding: 8px 12px; margin-right: 8px; }
+  </style>
+</head>
+<body>
+  <h1>CSV to Insights</h1>
+  <div class="muted">Upload a CSV or try the sample. Runs entirely in your browser.</div>
+
+  <div class="card">
+    <input type="file" id="fileInput" accept=".csv,text/csv" />
+    <button id="analyzeBtn">Upload and Analyze</button>
+    <button id="sampleBtn">Try sample</button>
+    <div id="status" class="muted"></div>
+  </div>
+
+  <div id="result" class="card" style="display:none"></div>
+
+  <script>
+    const $ = (sel) => document.querySelector(sel);
+
+    function guessType(values) {
+      const nonNull = values.filter(v => v !== null && v !== undefined && String(v).trim() !== '');
+      if (nonNull.length === 0) return 'unknown';
+
+      const lower = nonNull.map(v => String(v).trim().toLowerCase());
+      const truthy = new Set(['true','t','yes','y','1']);
+      const falsy = new Set(['false','f','no','n','0']);
+      if (lower.every(v => truthy.has(v) || falsy.has(v))) return 'boolean-like';
+
+      const numParsed = nonNull.map(v => Number(String(v).replace(/,/g,'').trim()));
+      const numOk = numParsed.filter(x => Number.isFinite(x)).length / nonNull.length;
+      if (numOk >= 0.8) return 'float';
+
+      const dateOk = nonNull.filter(v => !isNaN(Date.parse(v))).length / nonNull.length;
+      if (dateOk >= 0.8) return 'datetime';
+
+      return 'string';
+    }
+
+    function statsNumeric(values) {
+      const nums = values.map(v => Number(String(v).replace(/,/g,'').trim())).filter(x => Number.isFinite(x));
+      if (nums.length === 0) return {};
+      nums.sort((a,b)=>a-b);
+      const min = nums[0];
+      const max = nums[nums.length-1];
+      const mean = nums.reduce((a,b)=>a+b,0)/nums.length;
+      const mid = Math.floor(nums.length/2);
+      const median = nums.length % 2 ? nums[mid] : (nums[mid-1] + nums[mid]) / 2;
+      const variance = nums.reduce((a,b)=>a + Math.pow(b - mean, 2), 0) / (nums.length > 1 ? (nums.length - 1) : 1);
+      const std = Math.sqrt(variance);
+      return { min, max, mean, median, std };
+    }
+
+    function statsDatetime(values) {
+      const dates = values.map(v => new Date(v)).filter(d => !isNaN(d.valueOf()));
+      if (dates.length === 0) return {};
+      const ms = dates.map(d => d.valueOf());
+      const min = new Date(Math.min(...ms)).toISOString().replace('T',' ').slice(0,19);
+      const max = new Date(Math.max(...ms)).toISOString().replace('T',' ').slice(0,19);
+      return { min, max };
+    }
+
+    function summarize(data) {
+      const rows = data.length;
+      const columns = rows ? Object.keys(data[0]) : [];
+      const colSummaries = {};
+
+      for (const col of columns) {
+        const colVals = data.map(r => r[col]);
+        const nullPct = (colVals.filter(v => v === null || v === undefined || String(v).trim() === '').length / rows) * 100;
+        const unique = new Set(colVals.map(v => v === null || v === undefined ? '__NULL__' : String(v))).size - (colVals.some(v => v === null || v === undefined) ? 1 : 0);
+
+        const ltype = guessType(colVals);
+
+        const counts = new Map();
+        for (const v of colVals) {
+          const key = (v === null || v === undefined) ? '(null)' : String(v);
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+        const top_values = Array.from(counts.entries())
+          .filter(([k,_]) => k !== '(null)')
+          .sort((a,b)=>b[1]-a[1])
+          .slice(0,3)
+          .map(([value,count])=>({ value, count }));
+
+        let stats = {};
+        if (ltype === 'float') stats = statsNumeric(colVals);
+        else if (ltype === 'datetime') stats = statsDatetime(colVals);
+
+        colSummaries[col] = {
+          logical_type: ltype,
+          null_pct: Math.round(nullPct * 100) / 100,
+          unique,
+          top_values,
+          stats
+        };
+      }
+
+      const high_null_columns = Object.entries(colSummaries).filter(([c,s]) => s.null_pct >= 50).map(([c,_])=>c);
+      const id_like_columns = Object.entries(colSummaries).filter(([c,s]) => s.unique >= Math.max(10, Math.floor(0.9*rows))).map(([c,_])=>c);
+      const date_columns = Object.entries(colSummaries).filter(([c,s]) => s.logical_type === 'datetime').map(([c,_])=>c);
+
+      return {
+        rows,
+        columns: columns.length,
+        column_summaries: colSummaries,
+        high_null_columns,
+        id_like_columns,
+        date_columns
+      };
+    }
+
+    function render(filename, analysis, encoding='utf-8', delimiter='auto') {
+      const { rows, columns, column_summaries, high_null_columns, id_like_columns, date_columns } = analysis;
+      let html = '';
+      html += `<div class="row"><strong>File</strong>: ${filename || '(uploaded)'} </div>`;
+      html += `<div class="row"><strong>Encoding</strong>: <code>${encoding}</code> | <strong>Delimiter</strong>: <code>${delimiter}</code></div>`;
+      html += `<div class="row"><strong>Shape</strong>: ${rows.toLocaleString()} rows  ${columns} columns</div>`;
+      if (high_null_columns.length) html += `<div class="row"><strong>High-null columns (>=50%)</strong>: ${high_null_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+      if (id_like_columns.length) html += `<div class="row"><strong>High-cardinality columns</strong>: ${id_like_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+      if (date_columns.length) html += `<div class="row"><strong>Date columns</strong>: ${date_columns.map(c => `<span class='badge'>${c}</span>`).join('')}</div>`;
+
+      html += `<h3>Columns</h3>`;
+      html += `<table><thead><tr><th>Name</th><th>Type</th><th>Null %</th><th>Unique</th><th>Top values</th><th>Stats</th></tr></thead><tbody>`;
+      for (const [name, s] of Object.entries(column_summaries)) {
+        const top = (s.top_values || []).map(tv => `${tv.value} (${tv.count})`).join(', ');
+        const statsPairs = Object.entries(s.stats || {})
+          .filter(([_, v]) => v !== null && v !== undefined)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(', ');
+        html += `<tr>
+          <td><strong>${name}</strong></td>
+          <td>${s.logical_type}</td>
+          <td>${s.null_pct.toFixed(2)}%</td>
+          <td>${s.unique}</td>
+          <td>${top || ''}</td>
+          <td>${statsPairs || ''}</td>
+        </tr>`;
+      }
+      html += `</tbody></table>`;
+
+      const el = $('#result');
+      el.innerHTML = html;
+      el.style.display = '';
+    }
+
+    function analyzeParsed(filename, parsed) {
+      const data = parsed.data;
+      if (!data || !data.length) { $('#status').textContent = 'No rows found.'; return; }
+      const analysis = summarize(data);
+      render(filename, analysis, 'utf-8', parsed.meta && parsed.meta.delimiter || 'auto');
+      $('#status').textContent = 'Done.';
+    }
+
+    async function analyzeFile() {
+      const file = $('#fileInput').files[0];
+      if (!file) { $('#status').textContent = 'Please choose a CSV file first.'; return; }
+      $('#status').textContent = 'Parsing...';
+      $('#result').style.display = 'none';
+      Papa.parse(file, {
+        header: true,
+        skipEmptyLines: true,
+        dynamicTyping: false,
+        complete: (results) => analyzeParsed(file.name, results),
+        error: (err) => { $('#status').textContent = 'Error: ' + (err?.message || err); }
+      });
+    }
+
+    function analyzeSample() {
+      const sample = `Name,Age,JoinDate\nAlice,30,2023-01-02\nBob,,2021-05-06\nCharlie,35,2022-07-01`;
+      const results = Papa.parse(sample, { header: true, skipEmptyLines: true, dynamicTyping: false });
+      analyzeParsed('sample.csv (embedded)', results);
+    }
+
+    $('#analyzeBtn').addEventListener('click', analyzeFile);
+    $('#sampleBtn').addEventListener('click', analyzeSample);
+  </script>
+</body>
+</html>
